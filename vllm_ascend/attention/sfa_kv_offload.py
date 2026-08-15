@@ -1113,17 +1113,33 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             cache_blocks_per_row=cache_blocks_per_row,
             device=ql_nope_decode.device,
         )
-        external_plan_prepared = manager.prepare_fused_overlap_external_plan(
-            layer_name=layer_name,
-            num_tokens=num_tokens,
-            topk_indices_npu=topk_indices_decode.squeeze(1),
-            req_ids_npu=common_inputs.current_req_ids,
-            stable_prefix_lens_npu=common_inputs.stable_prefix_lens,
-            visible_seq_lens_npu=full_kv_actual_seq,
-            selection_membership_map=selection_membership_map,
-            capturing=get_forward_context().capturing,
-            skip_topk=self.skip_topk,
-        )
+        selection_external_plan = None
+        if manager.use_sparse_kv_runtime:
+            selection_external_plan = (
+                manager.prepare_fused_overlap_runtime_plan(
+                    layer_name=layer_name,
+                    num_tokens=num_tokens,
+                    topk_indices_npu=topk_indices_decode.squeeze(1),
+                    req_ids_npu=common_inputs.current_req_ids,
+                    stable_prefix_lens_npu=common_inputs.stable_prefix_lens,
+                    visible_seq_lens_npu=full_kv_actual_seq,
+                )
+            )
+            external_plan_prepared = True
+        else:
+            external_plan_prepared = (
+                manager.prepare_fused_overlap_external_plan(
+                    layer_name=layer_name,
+                    num_tokens=num_tokens,
+                    topk_indices_npu=topk_indices_decode.squeeze(1),
+                    req_ids_npu=common_inputs.current_req_ids,
+                    stable_prefix_lens_npu=common_inputs.stable_prefix_lens,
+                    visible_seq_lens_npu=full_kv_actual_seq,
+                    selection_membership_map=selection_membership_map,
+                    capturing=get_forward_context().capturing,
+                    skip_topk=self.skip_topk,
+                )
+            )
         if not external_plan_prepared:
             self._invalidate_fused_overlap_selection_rows(
                 selection_block_status,
@@ -1163,6 +1179,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             "selection_kv_block_table": selection_block_table,
             "selection_kv_block_status": selection_block_status,
             "selection_membership_map": selection_membership_map,
+            "selection_external_plan": selection_external_plan,
             "selection_topk_indices": topk_indices_decode,
             "full_k_rope": full_k_rope,
             "full_kv_cache": full_kv_cache,

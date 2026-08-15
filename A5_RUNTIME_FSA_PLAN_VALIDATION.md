@@ -1,0 +1,87 @@
+# A5 Runtime FSA Plan Validation
+
+This branch contains source-level integration only. It still requires a real
+Ascend A5/CANN/Bisheng build, correctness run, and profile.
+
+## Stage A: MemFabric Plan-only correctness
+
+Build and install the matching MemFabric branch first. Run its focused FSA
+Plan test for logical-row counts 1, 2, and 4. Compare every output against the
+existing CPU stable-row planner:
+
+```text
+logical_to_physical
+last_req_ids
+slot_to_token
+lru_slots
+current_slots
+miss_count / miss_tokens / miss_slots
+encoded_plan values and controls
+current_linear_slots
+```
+
+Include request reorder/replacement, duplicate TopK, invalid and invisible
+tokens, stable-prefix invalidation, current-token hit/miss/not-in-TopK, and
+fewer evictable slots than misses.
+
+## Stage B: single-card vLLM smoke
+
+Use the normal project build/install commands, then explicitly opt in:
+
+```bash
+export VLLM_ASCEND_SPARSE_KV_RUNTIME=1
+```
+
+Enable `use_fused_overlap` in the existing decode configuration and run one
+short single-card generation before graph capture and stress cases. There
+must be no CPU-plan status error and generated output must match the legacy
+fused route under the same model, prompt, sampling parameters, TopK, and
+capacity.
+
+## Stage C: profile the actual fused decode path
+
+The fused Runtime decode trace should contain:
+
+```text
+SparseKvMapFsaRowsRuntimeKernel
+SparseKvPlanFsaRuntimeKernel
+FusedSparseAttentionOverlap
+```
+
+It must not contain, for fused H2D decode:
+
+```text
+SparseKvTransferRuntimeKernelEntry
+OffloadOpsComputeLruResidentAddrs
+standalone H2D OffloadSparseCopyOps
+CPU LRU planner host callback
+```
+
+`OffloadSparseCopyOps` may still appear for the independent D2H writeback;
+classify it by direction and call site before treating it as a fallback.
+
+## Stage D: controlled A/B
+
+Compare with identical model, prompts, batch, output length, TopK, resident
+capacity, and device settings:
+
+```text
+A. CPU planner + fused attention
+B. Runtime Plan + TransferRuntime + normal SFA
+C. Runtime FSA Plan + fused Copy+Attention
+```
+
+Collect end-to-end latency, prompt/generation throughput, MapRows duration,
+PlanFsa duration, fused-attention duration, and total kernel launches. Begin
+with 20 measured iterations; run long stress/1000 iterations only after
+correctness and short profiling pass.
+
+## Still unverified locally
+
+```text
+NEEDS_A5_BUILD
+NEEDS_A5_RUNTIME_TEST
+NEEDS_A5_CORRECTNESS_TEST
+NEEDS_A5_PROFILE
+NEEDS_A5_PERFORMANCE_TEST
+```

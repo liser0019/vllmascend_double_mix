@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include <cstdint>
 #include <map>
 #include <vector>
 #include <numeric>
@@ -427,6 +428,22 @@ void FusedSparseAttentionOverlapMlaTiling::FillTilingBaseParamsMla()
         }
     }
     tilingData_.baseParams.set_selectionMembershipStride(selectionMembershipStride);
+    uint32_t selectionExternalPlanStride = 0;
+    if (IsFusedSparseAttentionOverlapStandaloneOp(sfaInfo_->opName)) {
+        const gert::StorageShape *externalPlanShape =
+            context_->GetInputShape(SELECTION_EXTERNAL_PLAN_INPUT_INDEX);
+        if (externalPlanShape != nullptr &&
+            externalPlanShape->GetStorageShape().GetDimNum() == 2) {
+            int64_t externalLastDim =
+                externalPlanShape->GetStorageShape().GetDim(1);
+            if (externalLastDim > 0 && externalLastDim <= UINT32_MAX) {
+                selectionExternalPlanStride =
+                    static_cast<uint32_t>(externalLastDim);
+            }
+        }
+    }
+    tilingData_.baseParams.set_selectionExternalPlanStride(
+        selectionExternalPlanStride);
     tilingData_.baseParams.set_attentionMode(sfaInfo_->attentionMode);
     tilingData_.baseParams.set_returnSoftmaxLse(sfaInfo_->returnSoftmaxLse);
     tilingData_.baseParams.set_isActualLenDimsNull(sfaInfo_->actualQSeqLenFlag ? 0U : 1U);

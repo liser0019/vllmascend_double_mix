@@ -51,9 +51,11 @@ public:
         const GlobalTensor<int32_t> &selectionKvBlockTableGm,
         const GlobalTensor<int32_t> &selectionKvBlockStatusGm,
         const GlobalTensor<int16_t> &selectionMembershipMapGm,
+        const GlobalTensor<int16_t> &selectionExternalPlanGm,
         const GlobalTensor<int32_t> &selectionKvActualSeqGm, int64_t selectionKvBlockSize,
         int64_t selectionMaxBlockNum, int64_t selectionTopkBlockSize,
         int64_t selectionStatusStride, int64_t selectionMembershipStride,
+        int64_t selectionExternalPlanStride, bool enableExternalNpuPlan,
         bool enableSelectionUpdate);
     __aicore__ inline void InitVec1GlobalTensor(GlobalTensor<MM1_OUT_T> mm1ResGm, GlobalTensor<KV_T> vec1ResGm,
                                                 GlobalTensor<int32_t> actualSeqLengthsQGm,
@@ -128,6 +130,8 @@ public:
         bool &membershipSlotMapLoaded);
     __aicore__ inline bool IsSelectionMembershipMapReady(
         int64_t membershipBase, LocalTensor<int16_t> controlLocal);
+    __aicore__ inline bool IsSelectionExternalPlanReady(
+        int64_t logicalRow, LocalTensor<int16_t> controlLocal);
     __aicore__ inline void ClearSelectionUpdatePlanMarker(int64_t membershipBase);
     __aicore__ inline void WriteSelectionUpdatePlan(
         int64_t membershipBase, int32_t planCount, int32_t selectionHitCount,
@@ -335,13 +339,16 @@ private:
     GlobalTensor<int32_t> selectionKvBlockTableGm_;
     GlobalTensor<int32_t> selectionKvBlockStatusGm_;
     GlobalTensor<int16_t> selectionMembershipMapGm_;
+    GlobalTensor<int16_t> selectionExternalPlanGm_;
     GlobalTensor<int32_t> selectionKvActualSeqGm_;
     int64_t selectionKvBlockSize_ = 0;
     int64_t selectionMaxBlockNum_ = 0;
     int64_t selectionTopkBlockSize_ = 0;
     int64_t selectionStatusStride_ = 0;
     int64_t selectionMembershipStride_ = 0;
+    int64_t selectionExternalPlanStride_ = 0;
     bool enableSelectionUpdate_ = false;
+    bool enableExternalNpuPlan_ = false;
     bool useAllCoreSelectionUpdate_ = false;
     bool selectionSourceReadyAtEntry_ = false;
     bool selectionUpdatePlanActive_ = false;
@@ -351,6 +358,7 @@ private:
     int64_t selectionDataRow_ = -1;
     int64_t selectionDirectRowStride_ = 0;
     bool selectionPairedCopyActive_ = false;
+    bool selectionExternalNpuPlanActive_ = false;
 
     // ================================Local Buffer�?===================================
     TBuf<> inputBuff1;            // 64K
@@ -457,9 +465,11 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
     const GlobalTensor<int32_t> &selectionKvBlockTableGm,
     const GlobalTensor<int32_t> &selectionKvBlockStatusGm,
     const GlobalTensor<int16_t> &selectionMembershipMapGm,
+    const GlobalTensor<int16_t> &selectionExternalPlanGm,
     const GlobalTensor<int32_t> &selectionKvActualSeqGm, int64_t selectionKvBlockSize,
     int64_t selectionMaxBlockNum, int64_t selectionTopkBlockSize,
     int64_t selectionStatusStride, int64_t selectionMembershipStride,
+    int64_t selectionExternalPlanStride, bool enableExternalNpuPlan,
     bool enableSelectionUpdate)
 {
     this->selectionKRopeGm_ = selectionKRopeGm;
@@ -467,6 +477,7 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
     this->selectionKvBlockTableGm_ = selectionKvBlockTableGm;
     this->selectionKvBlockStatusGm_ = selectionKvBlockStatusGm;
     this->selectionMembershipMapGm_ = selectionMembershipMapGm;
+    this->selectionExternalPlanGm_ = selectionExternalPlanGm;
     this->selectionKvActualSeqGm_ = selectionKvActualSeqGm;
     this->selectionKvBlockSize_ = selectionKvBlockSize;
     this->selectionMaxBlockNum_ = selectionMaxBlockNum;
@@ -477,6 +488,8 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
     this->selectionMembershipStride_ =
         selectionMembershipStride >= SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT ?
         selectionMembershipStride : SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT;
+    this->selectionExternalPlanStride_ = selectionExternalPlanStride;
+    this->enableExternalNpuPlan_ = enableExternalNpuPlan;
     this->enableSelectionUpdate_ = enableSelectionUpdate;
     this->useAllCoreSelectionUpdate_ = enableSelectionUpdate;
 }
@@ -1969,6 +1982,40 @@ FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::IsS
 }
 
 template <typename FusedSparseAttentionOverlapTraits>
+__aicore__ inline bool
+FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::IsSelectionExternalPlanReady(
+    int64_t logicalRow, LocalTensor<int16_t> controlLocal)
+{
+    int64_t topkCount = static_cast<int64_t>(constInfo.sparseBlockCount);
+    int64_t controlOffset = CeilDiv(
+        topkCount,
+        static_cast<int64_t>(SELECTION_MEMBERSHIP_ALIGNMENT_INT16_COUNT)) *
+        static_cast<int64_t>(SELECTION_MEMBERSHIP_ALIGNMENT_INT16_COUNT);
+    if (!enableExternalNpuPlan_ || selectionExternalPlanStride_ <
+            controlOffset + SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT) {
+        return false;
+    }
+    DataCopyExtParams controlParams;
+    controlParams.blockCount = 1;
+    controlParams.blockLen =
+        SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT * sizeof(int16_t);
+    controlParams.srcStride = 0;
+    controlParams.dstStride = 0;
+    DataCopyPadExtParams<int16_t> controlPadParams{false, 0, 0, 0};
+    DataCopyPad(
+        controlLocal,
+        selectionExternalPlanGm_[
+            logicalRow * selectionExternalPlanStride_ + controlOffset],
+        controlParams, controlPadParams);
+    SetFlag<AscendC::HardEvent::MTE2_S>(0);
+    WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+    return controlLocal.GetValue(0) == SELECTION_MEMBERSHIP_READY_MARKER &&
+           controlLocal.GetValue(1) ==
+               SELECTION_EXTERNAL_PLAN_READY_MARKER &&
+           controlLocal.GetValue(2) == topkCount;
+}
+
+template <typename FusedSparseAttentionOverlapTraits>
 __aicore__ inline void
 FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::ClearSelectionUpdatePlanMarker(
     int64_t membershipBase)
@@ -2322,6 +2369,11 @@ FusedSparseAttentionOverlapVectorService<FusedSparseAttentionOverlapTraits>::Pro
             topkBlockAlign * sizeof(int16_t) / sizeof(int32_t)];
     int64_t membershipBase = selectionRow * selectionMembershipStride_;
 
+    if (IsSelectionExternalPlanReady(selectionRow,
+                                     gatheredMembershipLocal)) {
+        selectionKvActualSeqGm_.SetValue(selectionRow, topkCount);
+        return;
+    }
     IsSelectionMembershipMapReady(membershipBase, gatheredMembershipLocal);
     if (gatheredMembershipLocal.GetValue(1) ==
         SELECTION_EXTERNAL_PLAN_READY_MARKER) {
@@ -2787,9 +2839,21 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
     planParams.srcStride = 0;
     planParams.dstStride = 0;
     DataCopyPadExtParams<int16_t> planPadParams{false, 0, 0, 0};
-    DataCopyPad(planLocal,
-        selectionMembershipMapGm_[membershipBase + selectionUpdatePlanOffset_ + logicalPlanStart],
-        planParams, planPadParams);
+    if (selectionExternalNpuPlanActive_) {
+        int64_t externalBase =
+            logicalSelectionRow * selectionExternalPlanStride_;
+        DataCopyPad(
+            planLocal,
+            selectionExternalPlanGm_[externalBase +
+                selectionUpdatePlanOffset_ + logicalPlanStart],
+            planParams, planPadParams);
+    } else {
+        DataCopyPad(
+            planLocal,
+            selectionMembershipMapGm_[membershipBase +
+                selectionUpdatePlanOffset_ + logicalPlanStart],
+            planParams, planPadParams);
+    }
     SetFlag<AscendC::HardEvent::MTE2_S>(1);
     WaitFlag<AscendC::HardEvent::MTE2_S>(1);
 
@@ -3272,6 +3336,7 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
     selectionUpdatePlanCount_ = 0;
     selectionDirectRowStride_ = 0;
     selectionPairedCopyActive_ = false;
+    selectionExternalNpuPlanActive_ = false;
     bool useSelectionPlanSource = false;
     bool useExternalPlanSource = false;
     int64_t selectionRow = -1;
@@ -3282,8 +3347,14 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
         selectionMembershipBase = selectionRow * selectionMembershipStride_;
         LocalTensor<int16_t> controlLocal =
             v0ValidSizeBuff.Get<int16_t>()[SELECTION_STATUS_UB_OFFSET * sizeof(int32_t) / sizeof(int16_t)];
-        bool membershipMapReady =
-            IsSelectionMembershipMapReady(selectionMembershipBase, controlLocal);
+        bool externalNpuPlanReady =
+            IsSelectionExternalPlanReady(selectionRow, controlLocal);
+        bool membershipMapReady = false;
+        if (!externalNpuPlanReady) {
+            membershipMapReady = IsSelectionMembershipMapReady(
+                selectionMembershipBase, controlLocal);
+        }
+        selectionExternalNpuPlanActive_ = externalNpuPlanReady;
         int16_t planMarker = controlLocal.GetValue(1);
         selectionSparseUpdatePlanActive_ =
             planMarker == SELECTION_SPARSE_PLAN_READY_MARKER;
@@ -3368,10 +3439,21 @@ __aicore__ inline void FusedSparseAttentionOverlapVectorService<FusedSparseAtten
         planParams.srcStride = 0;
         planParams.dstStride = 0;
         DataCopyPadExtParams<int16_t> planPadParams{false, 0, 0, 0};
-        DataCopyPad(selectionPlanLocal,
-            selectionMembershipMapGm_[selectionMembershipBase +
-                                      selectionUpdatePlanOffset_ + logicalPlanStart],
-            planParams, planPadParams);
+        if (selectionExternalNpuPlanActive_) {
+            int64_t externalBase =
+                selectionRow * selectionExternalPlanStride_;
+            DataCopyPad(
+                selectionPlanLocal,
+                selectionExternalPlanGm_[externalBase +
+                    selectionUpdatePlanOffset_ + logicalPlanStart],
+                planParams, planPadParams);
+        } else {
+            DataCopyPad(
+                selectionPlanLocal,
+                selectionMembershipMapGm_[selectionMembershipBase +
+                    selectionUpdatePlanOffset_ + logicalPlanStart],
+                planParams, planPadParams);
+        }
         SetFlag<AscendC::HardEvent::MTE2_S>(1);
         WaitFlag<AscendC::HardEvent::MTE2_S>(1);
     }

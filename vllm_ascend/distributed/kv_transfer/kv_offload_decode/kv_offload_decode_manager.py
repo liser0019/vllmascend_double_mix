@@ -20,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import KVOffloadDecodeConfig
+from vllm_ascend import envs
 
 
 # Main BF16 cache: [k_cache, v_cache, k_cache_cpu, v_cache_cpu,
@@ -263,6 +264,7 @@ class KVOffloadDecodeManager:
         self.topk_buffer_size = kv_offload_decode_config.topk_buffer_size
         self.topk = kv_offload_decode_config.topk
         self.use_fused_overlap = bool(getattr(kv_offload_decode_config, "use_fused_overlap", False))
+        self.use_sparse_kv_runtime = envs.VLLM_ASCEND_SPARSE_KV_RUNTIME
 
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -366,7 +368,8 @@ class KVOffloadDecodeManager:
         )
 
     def _warmup_external_lru_planner_threads(self) -> int:
-        if not (self.use_fused_overlap and self.tp_rank == 0):
+        if not (self.use_fused_overlap and not self.use_sparse_kv_runtime
+                and self.tp_rank == 0):
             return 0
         warmed_threads = self.kv_offload_decode_cpp.warmup_lru_resident_threads(
             self.lru_workspace_threads
@@ -607,16 +610,17 @@ class KVOffloadDecodeManager:
         device = self.topk_buffers_k[0].device
         if self.use_fused_overlap:
             self.current_kv_save_stream = torch_npu.npu.Stream()
-            self.fused_plan_stream = torch_npu.npu.Stream()
-            self.fused_plan_metadata_npu = torch.zeros(
-                1 + self.max_num_topk_rows,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.fused_plan_status_npu = self.fused_plan_metadata_npu[:1]
-            self.fused_plan_current_linear_slots_npu = (
-                self.fused_plan_metadata_npu[1:]
-            )
+            if not self.use_sparse_kv_runtime:
+                self.fused_plan_stream = torch_npu.npu.Stream()
+                self.fused_plan_metadata_npu = torch.zeros(
+                    1 + self.max_num_topk_rows,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                self.fused_plan_status_npu = self.fused_plan_metadata_npu[:1]
+                self.fused_plan_current_linear_slots_npu = (
+                    self.fused_plan_metadata_npu[1:]
+                )
             self.current_kv_by_layer: dict[
                 int, tuple[torch.Tensor, torch.Tensor]
             ] = {}
@@ -877,6 +881,93 @@ class KVOffloadDecodeManager:
         self.lru_epochs_ptr = self.lru_epochs.data_ptr()
         self.lru_physical_row_workspace_ptr = self.lru_physical_row_workspace.data_ptr()
 
+        if self.use_sparse_kv_runtime:
+            self._allocate_sparse_kv_runtime_buffers(
+                device, self.block_table_cpu.shape[1])
+
+    def _allocate_sparse_kv_runtime_buffers(
+        self,
+        device: torch.device,
+        max_block_num: int,
+    ) -> None:
+        """Preallocate all raw-pointer inputs for same-stream Runtime reuse."""
+        required = (
+            "get_sparse_kv_plan_workspace_size",
+            "get_sparse_kv_fsa_row_map_workspace_size",
+            "get_sparse_kv_fsa_plan_row_stride",
+            "sparse_kv_plan_fsa_runtime",
+            "sparse_kv_load_runtime",
+        )
+        missing = [name for name in required if not hasattr(offload, name)]
+        if missing:
+            raise RuntimeError(
+                "VLLM_ASCEND_SPARSE_KV_RUNTIME requires a matching "
+                f"MemFabric build; missing APIs: {missing}"
+            )
+
+        rows = self.max_num_topk_rows
+        capacity = self.topk_buffer_size
+        self.runtime_req_ids_npu = torch.empty(
+            rows, dtype=torch.int64, device=device)
+        self.runtime_topk_indices_npu = torch.empty(
+            (rows, self.topk), dtype=torch.int32, device=device)
+        self.runtime_stable_prefix_lens_npu = torch.empty(
+            rows, dtype=torch.int32, device=device)
+        self.runtime_visible_seq_lens_npu = torch.empty(
+            rows, dtype=torch.int32, device=device)
+        self.runtime_block_table_npu = torch.empty(
+            (rows, max_block_num), dtype=torch.int32, device=device)
+        self.runtime_row_to_req_npu = torch.empty(
+            rows, dtype=torch.int64, device=device)
+
+        self.runtime_last_req_ids_npu_list = [torch.full(
+            (rows,), -1, dtype=torch.int64, device=device)
+            for _ in range(self.num_layers)]
+        self.runtime_slot_to_token_npu_list = [torch.full(
+            (rows, capacity), -1, dtype=torch.int32, device=device)
+            for _ in range(self.num_layers)]
+        identity_lru = torch.arange(
+            capacity, dtype=torch.int32, device=device).view(1, -1).expand(
+                rows, -1).clone()
+        self.runtime_lru_slots_npu_list = [identity_lru.clone()
+                                           for _ in range(self.num_layers)]
+        self.runtime_current_slots_npu = torch.empty(
+            (rows, self.topk), dtype=torch.int32, device=device)
+        self.runtime_miss_count_npu = torch.empty(
+            rows, dtype=torch.int32, device=device)
+        self.runtime_miss_tokens_npu = torch.empty(
+            (rows, self.topk), dtype=torch.int32, device=device)
+        self.runtime_miss_slots_npu = torch.empty(
+            (rows, self.topk), dtype=torch.int32, device=device)
+
+        compact_bytes = offload.get_sparse_kv_plan_workspace_size(
+            rows, self.topk, capacity)
+        row_map_bytes = offload.get_sparse_kv_fsa_row_map_workspace_size(
+            rows, rows)
+        if compact_bytes <= 0 or row_map_bytes <= 0:
+            raise RuntimeError("MemFabric returned an invalid Runtime workspace")
+        self.runtime_compact_workspace_npu = torch.empty(
+            compact_bytes, dtype=torch.uint8, device=device)
+        self.runtime_row_map_workspace_npu = torch.empty(
+            row_map_bytes, dtype=torch.uint8, device=device)
+        self.runtime_external_plan_stride = (
+            offload.get_sparse_kv_fsa_plan_row_stride(self.topk)
+        )
+        self.runtime_external_plan_npu = torch.empty(
+            (rows, self.runtime_external_plan_stride),
+            dtype=torch.int16,
+            device=device,
+        )
+        self.runtime_current_linear_slots_npu = torch.empty(
+            rows, dtype=torch.int32, device=device)
+
+        # Raw-pointer MemFabric launches cannot extend a temporary Tensor's
+        # allocator lifetime.  These manager-owned buffers are reused only
+        # under a same-current-stream contract: staging copies -> Plan ->
+        # Transfer/Fused Attention must remain ordered before the next reuse.
+        # Concurrent multi-stream submissions require per-stream/double
+        # buffering and explicit events; they are intentionally unsupported.
+
     def offload_new_kv(
         self,
         layer_name: str,
@@ -1040,6 +1131,18 @@ class KVOffloadDecodeManager:
         capturing: bool = False,
         skip_topk: bool = False,
     ):
+        if self.use_sparse_kv_runtime:
+            return self._onload_topk_kv_runtime(
+                layer_name=layer_name,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                block_table=block_table,
+                topk_indices_npu=topk_indices_npu,
+                current_slots_npu=current_slots_npu,
+                req_ids_npu=req_ids_npu,
+                stable_prefix_lens_npu=stable_prefix_lens_npu,
+                token_to_req_npu=token_to_req_npu,
+            )
         layer_id = self._get_offload_layer_id(layer_name)
         if num_tokens > self.max_num_topk_rows:
             raise ValueError(
@@ -1145,6 +1248,71 @@ class KVOffloadDecodeManager:
 
         current_slots_cpu = self.lru_current_slots_cpu[:num_tokens]
         current_slots_npu[:num_tokens].copy_(current_slots_cpu, non_blocking=capturing)
+
+    def _onload_topk_kv_runtime(
+        self,
+        layer_name: str,
+        num_tokens: int,
+        num_reqs: int,
+        block_table: torch.Tensor,
+        topk_indices_npu: torch.Tensor,
+        current_slots_npu: torch.Tensor,
+        req_ids_npu: torch.Tensor,
+        stable_prefix_lens_npu: torch.Tensor,
+        token_to_req_npu: torch.Tensor | None,
+    ) -> None:
+        """Submit normal Runtime Plan -> Transfer on the current stream."""
+        if num_tokens <= 0 or num_tokens > self.max_num_topk_rows:
+            raise ValueError("normal Runtime logical-row count is invalid")
+        layer_id = self._get_offload_layer_id(layer_name)
+        self.runtime_req_ids_npu[:num_tokens].copy_(req_ids_npu[:num_tokens])
+        self.runtime_topk_indices_npu[:num_tokens].copy_(
+            topk_indices_npu[:num_tokens])
+        self.runtime_stable_prefix_lens_npu[:num_tokens].copy_(
+            stable_prefix_lens_npu[:num_tokens])
+
+        if token_to_req_npu is not None:
+            self.runtime_row_to_req_npu[:num_tokens].copy_(
+                token_to_req_npu[:num_tokens])
+            torch.index_select(
+                block_table,
+                0,
+                self.runtime_row_to_req_npu[:num_tokens],
+                out=self.runtime_block_table_npu[:num_tokens],
+            )
+        else:
+            if num_tokens != num_reqs:
+                raise ValueError(
+                    "normal Runtime requires token_to_req for token-level rows"
+                )
+            self.runtime_block_table_npu[:num_tokens].copy_(
+                block_table[:num_tokens])
+
+        result = offload.sparse_kv_load_runtime(
+            self.runtime_req_ids_npu[:num_tokens],
+            self.runtime_last_req_ids_npu_list[layer_id][:num_tokens],
+            self.runtime_topk_indices_npu[:num_tokens],
+            self.runtime_stable_prefix_lens_npu[:num_tokens],
+            self.runtime_slot_to_token_npu_list[layer_id][:num_tokens],
+            self.runtime_lru_slots_npu_list[layer_id][:num_tokens],
+            current_slots_npu[:num_tokens],
+            self.runtime_miss_count_npu[:num_tokens],
+            self.runtime_miss_tokens_npu[:num_tokens],
+            self.runtime_miss_slots_npu[:num_tokens],
+            self.runtime_compact_workspace_npu,
+            self.runtime_block_table_npu[:num_tokens],
+            self.gvas_k_bases[layer_id],
+            self.gvas_v_bases[layer_id],
+            self.addr_k_bases[layer_id],
+            self.addr_v_bases[layer_id],
+            self.block_size,
+            self.token_size_bytes_k,
+            self.token_size_bytes_v,
+            self.max_model_len,
+            current_slots_npu.device,
+        )
+        if result not in (None, 0):
+            raise RuntimeError(f"MemFabric sparse_kv_load_runtime failed: {result}")
 
     def prepare_fused_overlap_external_plan(
         self,
@@ -1343,6 +1511,79 @@ class KVOffloadDecodeManager:
         self.fused_overlap_plan_membership_map = selection_membership_map
         return True
 
+    def prepare_fused_overlap_runtime_plan(
+        self,
+        layer_name: str,
+        num_tokens: int,
+        topk_indices_npu: torch.Tensor,
+        req_ids_npu: torch.Tensor,
+        stable_prefix_lens_npu: torch.Tensor,
+        visible_seq_lens_npu: torch.Tensor,
+    ) -> torch.Tensor:
+        """Submit MapRows + PlanFsa and return the NPU external-plan view.
+
+        All staging copies and both MemFabric kernels use the current NPU
+        stream.  There is deliberately no CPU planner, side plan stream,
+        TransferRuntime, Host callback, or synchronization in this path.
+        """
+        if not (self.use_sparse_kv_runtime and self.use_fused_overlap):
+            raise RuntimeError("NPU FSA plan requires runtime+fused_overlap")
+        if num_tokens <= 0 or num_tokens > self.max_num_topk_rows:
+            raise ValueError(
+                "NPU FSA plan rows exceed persistent capacity: "
+                f"rows={num_tokens}, capacity={self.max_num_topk_rows}"
+            )
+        expected_topk = (num_tokens, self.topk)
+        if tuple(topk_indices_npu.shape) != expected_topk:
+            raise ValueError(
+                f"NPU FSA TopK shape must be {expected_topk}, got "
+                f"{tuple(topk_indices_npu.shape)}"
+            )
+        for name, tensor in (
+            ("req_ids", req_ids_npu),
+            ("stable_prefix_lens", stable_prefix_lens_npu),
+            ("visible_seq_lens", visible_seq_lens_npu),
+        ):
+            if tuple(tensor.shape) != (num_tokens,):
+                raise ValueError(
+                    f"NPU FSA {name} must have shape ({num_tokens},), got "
+                    f"{tuple(tensor.shape)}"
+                )
+
+        layer_id = self._get_offload_layer_id(layer_name)
+        self.runtime_req_ids_npu[:num_tokens].copy_(req_ids_npu)
+        self.runtime_topk_indices_npu[:num_tokens].copy_(topk_indices_npu)
+        self.runtime_stable_prefix_lens_npu[:num_tokens].copy_(
+            stable_prefix_lens_npu)
+        self.runtime_visible_seq_lens_npu[:num_tokens].copy_(
+            visible_seq_lens_npu)
+
+        plan = self.runtime_external_plan_npu[:num_tokens]
+        result = offload.sparse_kv_plan_fsa_runtime(
+            self.runtime_req_ids_npu[:num_tokens],
+            self.runtime_last_req_ids_npu_list[layer_id],
+            self.runtime_topk_indices_npu[:num_tokens],
+            self.runtime_stable_prefix_lens_npu[:num_tokens],
+            self.runtime_visible_seq_lens_npu[:num_tokens],
+            self.runtime_slot_to_token_npu_list[layer_id],
+            self.runtime_lru_slots_npu_list[layer_id],
+            self.runtime_current_slots_npu[:num_tokens],
+            self.runtime_miss_count_npu[:num_tokens],
+            self.runtime_miss_tokens_npu[:num_tokens],
+            self.runtime_miss_slots_npu[:num_tokens],
+            self.runtime_compact_workspace_npu,
+            self.runtime_row_map_workspace_npu,
+            plan,
+            self.runtime_current_linear_slots_npu[:num_tokens],
+            self.max_model_len,
+            self.runtime_req_ids_npu.device,
+        )
+        if result not in (None, 0):
+            raise RuntimeError(
+                f"MemFabric sparse_kv_plan_fsa_runtime failed: {result}"
+            )
+        return plan
+
     def inject_current_kv_into_selection(
         self,
         layer_name: str,
@@ -1357,12 +1598,16 @@ class KVOffloadDecodeManager:
             raise RuntimeError(
                 f"current decode K/V is unavailable for fused layer {layer_name}"
             )
-        if capturing:
+        if capturing and not self.use_sparse_kv_runtime:
             torch_npu.npu.current_stream().wait_stream(self.fused_plan_stream)
         current_k, current_rope = current_kv
         current_k = current_k.reshape(-1, selection_kv_cache.shape[-1])[:num_tokens]
         current_rope = current_rope.reshape(-1, selection_k_rope.shape[-1])[:num_tokens]
-        linear_slots = self.fused_plan_current_linear_slots_npu[:num_tokens]
+        linear_slots = (
+            self.runtime_current_linear_slots_npu[:num_tokens]
+            if self.use_sparse_kv_runtime
+            else self.fused_plan_current_linear_slots_npu[:num_tokens]
+        )
         indices = linear_slots.view(-1, 1)
         flat_kv = selection_kv_cache.reshape(-1, selection_kv_cache.shape[-1])
         flat_rope = selection_k_rope.reshape(-1, selection_k_rope.shape[-1])

@@ -99,6 +99,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffectImpl(
     const at::Tensor &selection_kv_block_table,
     const at::Tensor &selection_kv_block_status,
     const at::Tensor &selection_membership_map,
+    const c10::optional<at::Tensor> &selection_external_plan,
     const at::Tensor &selection_topk_indices,
     const at::Tensor &full_k_rope,
     const at::Tensor &full_kv_cache,
@@ -118,6 +119,26 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffectImpl(
     CheckPositiveShape(query_nope, "query_nope");
     int64_t bsz_seq = query_nope.size(0);
     int64_t sparse_head_num = GetSelectionTopkHeadNum(selection_topk_indices);
+    if (selection_external_plan.has_value()) {
+        const at::Tensor &plan = selection_external_plan.value();
+        int64_t topk = selection_topk_indices.size(
+            selection_topk_indices.dim() - 1);
+        int64_t control_offset = ((topk + 15) / 16) * 16;
+        int64_t required_stride = control_offset + 16;
+        TORCH_CHECK(plan.device().type() == c10::DeviceType::PrivateUse1,
+                    "selection_external_plan must be an NPU tensor");
+        TORCH_CHECK(plan.scalar_type() == at::kShort,
+                    "selection_external_plan must have int16 dtype");
+        TORCH_CHECK(plan.is_contiguous() && plan.dim() == 2,
+                    "selection_external_plan must be contiguous rank-2 storage");
+        TORCH_CHECK(plan.size(0) >= bsz_seq &&
+                        plan.size(1) >= required_stride &&
+                        plan.size(1) % 16 == 0,
+                    "selection_external_plan has an invalid ABI V1 shape: rows=",
+                    plan.size(0), ", stride=", plan.size(1),
+                    ", required_rows=", bsz_seq,
+                    ", required_stride=", required_stride);
+    }
     int64_t kv_cache_dim = full_kv_cache.size(full_kv_cache.dim() - 1);
     TORCH_CHECK(query_nope.size(query_nope.dim() - 1) == kv_cache_dim,
                 "query_nope last dim should equal full_kv_cache last dim, but got ",
@@ -159,6 +180,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffectImpl(
                  selection_kv_block_table,
                  selection_kv_block_status,
                  selection_membership_map,
+                 selection_external_plan,
                  scale_value,
                  sparse_block_size,
                  layout_query_ptr,
@@ -177,6 +199,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffect(
     const at::Tensor &selection_kv_block_table,
     const at::Tensor &selection_kv_block_status,
     const at::Tensor &selection_membership_map,
+    const c10::optional<at::Tensor> &selection_external_plan,
     const at::Tensor &selection_topk_indices,
     const at::Tensor &full_k_rope,
     const at::Tensor &full_kv_cache,
@@ -211,6 +234,7 @@ inline at::Tensor RunFusedSparseAttentionOverlapSideEffect(
         selection_kv_block_table,
         selection_kv_block_status,
         selection_membership_map,
+        selection_external_plan,
         selection_topk_indices,
         full_k_rope,
         full_kv_cache,
@@ -245,7 +269,8 @@ inline at::Tensor npu_fused_sparse_attention_overlap(
     int64_t selection_topk_block_size,
     c10::string_view layout_query,
     c10::string_view layout_kv,
-    int64_t sparse_mode)
+    int64_t sparse_mode,
+    const c10::optional<at::Tensor> &selection_external_plan)
 {
     return RunFusedSparseAttentionOverlapSideEffect(
         query,
@@ -254,6 +279,7 @@ inline at::Tensor npu_fused_sparse_attention_overlap(
         selection_kv_block_table,
         selection_kv_block_status,
         selection_membership_map,
+        selection_external_plan,
         selection_topk_indices,
         full_k_rope,
         full_kv_cache,
@@ -286,7 +312,8 @@ inline at::Tensor npu_fused_sparse_attention_overlap_cpu_source(
     int64_t selection_topk_block_size,
     c10::string_view layout_query,
     c10::string_view layout_kv,
-    int64_t sparse_mode)
+    int64_t sparse_mode,
+    const c10::optional<at::Tensor> &selection_external_plan = c10::nullopt)
 {
     return npu_fused_sparse_attention_overlap(query,
                                               selection_k_rope,
@@ -305,7 +332,8 @@ inline at::Tensor npu_fused_sparse_attention_overlap_cpu_source(
                                               selection_topk_block_size,
                                               layout_query,
                                               layout_kv,
-                                              sparse_mode);
+                                              sparse_mode,
+                                              selection_external_plan);
 }
 
 } // namespace vllm_ascend

@@ -394,8 +394,10 @@ at::Tensor npu_fused_sparse_attention_overlap_meta(
     int64_t selection_topk_block_size,
     c10::string_view layout_query,
     c10::string_view layout_kv,
-    int64_t sparse_mode)
+    int64_t sparse_mode,
+    const c10::optional<at::Tensor> &selection_external_plan)
 {
+    (void)selection_external_plan;
     for (size_t i = 0; i < query.sizes().size(); i++) {
         TORCH_CHECK(query.size(i) > 0, "All values within query's shape should be greater "
                                        "than 0, but shape[", i, "] is ", query.size(i));

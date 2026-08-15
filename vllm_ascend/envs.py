@@ -138,6 +138,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Enable non-sensitive MemFabric KV checksum verification. 0 disables it
     # (default); 1 enables it and incurs device-to-host synchronization.
     "VLLM_ASCEND_MF_VERIFY": lambda: bool(int(os.getenv("VLLM_ASCEND_MF_VERIFY", "0"))),
+    # Enable the all-NPU multi-batch Sparse KV Runtime planner.  It remains
+    # opt-in until A5 build/correctness/profile validation is complete.
+    "VLLM_ASCEND_SPARSE_KV_RUNTIME": lambda: bool(
+        int(os.getenv("VLLM_ASCEND_SPARSE_KV_RUNTIME", "0"))
+    ),
 }
 
 # end-env-vars-definition

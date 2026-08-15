@@ -76,6 +76,7 @@ public:
                                 __gm__ uint8_t *selectionKvBlockTable,
                                 __gm__ uint8_t *selectionKvBlockStatus,
                                 __gm__ uint8_t *selectionMembershipMap,
+                                __gm__ uint8_t *selectionExternalPlan,
                                 __gm__ uint8_t *selectionKvActualSeq,
                                 bool enableSelectionUpdate);
 
@@ -225,6 +226,8 @@ template <typename FusedSparseAttentionOverlapTraits> __aicore__ inline void Fus
     constInfo.selectionBlockTableStride = tilingData->baseParams.selectionBlockTableStride;
     constInfo.selectionStatusStride = tilingData->baseParams.selectionStatusStride;
     constInfo.selectionMembershipStride = tilingData->baseParams.selectionMembershipStride;
+    constInfo.selectionExternalPlanStride =
+        tilingData->baseParams.selectionExternalPlanStride;
     constInfo.sparseMode = tilingData->baseParams.sparseMode;
 
     constInfo.preLoadNum = PRELOAD_NUM;
@@ -388,7 +391,9 @@ template <typename FusedSparseAttentionOverlapTraits>
 __aicore__ inline void FusedSparseAttentionOverlapMla<FusedSparseAttentionOverlapTraits>::InitSelectionUpdateGlobalTensor(
     __gm__ uint8_t *selectionKRope, __gm__ uint8_t *selectionKvCache,
     __gm__ uint8_t *selectionKvBlockTable, __gm__ uint8_t *selectionKvBlockStatus,
-    __gm__ uint8_t *selectionMembershipMap, __gm__ uint8_t *selectionKvActualSeq,
+    __gm__ uint8_t *selectionMembershipMap,
+    __gm__ uint8_t *selectionExternalPlan,
+    __gm__ uint8_t *selectionKvActualSeq,
     bool enableSelectionUpdate)
 {
     if (!enableSelectionUpdate) {
@@ -400,12 +405,20 @@ __aicore__ inline void FusedSparseAttentionOverlapMla<FusedSparseAttentionOverla
     GlobalTensor<int32_t> selectionKvBlockTableGm;
     GlobalTensor<int32_t> selectionKvBlockStatusGm;
     GlobalTensor<int16_t> selectionMembershipMapGm;
+    GlobalTensor<int16_t> selectionExternalPlanGm;
     GlobalTensor<int32_t> selectionKvActualSeqGm;
     selectionKRopeGm.SetGlobalBuffer((__gm__ KV_T *)selectionKRope);
     selectionKvCacheGm.SetGlobalBuffer((__gm__ KV_T *)selectionKvCache);
     selectionKvBlockTableGm.SetGlobalBuffer((__gm__ int32_t *)selectionKvBlockTable);
     selectionKvBlockStatusGm.SetGlobalBuffer((__gm__ int32_t *)selectionKvBlockStatus);
     selectionMembershipMapGm.SetGlobalBuffer((__gm__ int16_t *)selectionMembershipMap);
+    bool enableExternalNpuPlan =
+        selectionExternalPlan != nullptr &&
+        constInfo.selectionExternalPlanStride > 0;
+    if (enableExternalNpuPlan) {
+        selectionExternalPlanGm.SetGlobalBuffer(
+            (__gm__ int16_t *)selectionExternalPlan);
+    }
     selectionKvActualSeqGm.SetGlobalBuffer((__gm__ int32_t *)selectionKvActualSeq);
 
     int64_t selectionKvBlockSize = constInfo.kvCacheBlockSize;
@@ -419,9 +432,11 @@ __aicore__ inline void FusedSparseAttentionOverlapMla<FusedSparseAttentionOverla
             selectionKvBlockSize;
     }
     vectorService.InitSelectionUpdateGlobalTensor(selectionKRopeGm, selectionKvCacheGm,
-        selectionKvBlockTableGm, selectionKvBlockStatusGm, selectionMembershipMapGm,
+        selectionKvBlockTableGm, selectionKvBlockStatusGm,
+        selectionMembershipMapGm, selectionExternalPlanGm,
         selectionKvActualSeqGm, selectionKvBlockSize, selectionMaxBlockNum, 1,
-        constInfo.selectionStatusStride, constInfo.selectionMembershipStride, true);
+        constInfo.selectionStatusStride, constInfo.selectionMembershipStride,
+        constInfo.selectionExternalPlanStride, enableExternalNpuPlan, true);
 }
 
 template <typename FusedSparseAttentionOverlapTraits>

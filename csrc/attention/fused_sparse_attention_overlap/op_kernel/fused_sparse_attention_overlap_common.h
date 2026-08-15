@@ -188,6 +188,7 @@ struct ConstInfo {
     uint32_t selectionBlockTableStride = 0;
     uint32_t selectionStatusStride = 0;
     uint32_t selectionMembershipStride = 0;
+    uint32_t selectionExternalPlanStride = 0;
 };
 
 struct MSplitInfo {
