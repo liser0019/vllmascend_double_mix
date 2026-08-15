@@ -85,6 +85,44 @@ def test_normal_runtime_and_legacy_fused_routes_remain_available():
     assert "prepare_fused_overlap_external_plan(" in attention
 
 
+def test_normal_runtime_does_not_require_fsa_only_memfabric_apis():
+    manager = _text(MANAGER)
+    allocation = _method(
+        manager,
+        "    def _allocate_sparse_kv_runtime_buffers(",
+        "    def offload_new_kv(",
+    )
+    capability_gate = allocation[
+        allocation.index("        required = ["):
+        allocation.index("        missing = ")
+    ]
+    assert '"get_sparse_kv_plan_workspace_size"' in capability_gate
+    assert '"sparse_kv_load_runtime"' in capability_gate
+    assert "if self.use_fused_overlap:" in capability_gate
+    for name in (
+        "get_sparse_kv_fsa_row_map_workspace_size",
+        "get_sparse_kv_fsa_plan_row_stride",
+        "sparse_kv_plan_fsa_runtime",
+    ):
+        assert capability_gate.index(name) > capability_gate.index(
+            "if self.use_fused_overlap:"
+        )
+
+    fsa_buffers = allocation[allocation.index(
+        "        # FSA-only APIs and buffers"):
+    ]
+    assert "if self.use_fused_overlap:" in fsa_buffers
+    for name in (
+        "runtime_visible_seq_lens_npu",
+        "runtime_row_map_workspace_npu",
+        "runtime_external_plan_npu",
+        "runtime_current_linear_slots_npu",
+    ):
+        assert fsa_buffers.index(name) > fsa_buffers.index(
+            "if self.use_fused_overlap:"
+        )
+
+
 def test_plan_markers_and_stride_example_match_abi_v1():
     ready = 0x5A4D
     external_ready = 0x5A45

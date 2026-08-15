@@ -891,18 +891,22 @@ class KVOffloadDecodeManager:
         max_block_num: int,
     ) -> None:
         """Preallocate all raw-pointer inputs for same-stream Runtime reuse."""
-        required = (
+        required = [
             "get_sparse_kv_plan_workspace_size",
-            "get_sparse_kv_fsa_row_map_workspace_size",
-            "get_sparse_kv_fsa_plan_row_stride",
-            "sparse_kv_plan_fsa_runtime",
             "sparse_kv_load_runtime",
-        )
+        ]
+        if self.use_fused_overlap:
+            required.extend((
+                "get_sparse_kv_fsa_row_map_workspace_size",
+                "get_sparse_kv_fsa_plan_row_stride",
+                "sparse_kv_plan_fsa_runtime",
+            ))
         missing = [name for name in required if not hasattr(offload, name)]
         if missing:
             raise RuntimeError(
-                "VLLM_ASCEND_SPARSE_KV_RUNTIME requires a matching "
-                f"MemFabric build; missing APIs: {missing}"
+                "VLLM_ASCEND_SPARSE_KV_RUNTIME requires matching MemFabric "
+                f"APIs for fused_overlap={self.use_fused_overlap}; "
+                f"missing APIs: {missing}"
             )
 
         rows = self.max_num_topk_rows
@@ -912,8 +916,6 @@ class KVOffloadDecodeManager:
         self.runtime_topk_indices_npu = torch.empty(
             (rows, self.topk), dtype=torch.int32, device=device)
         self.runtime_stable_prefix_lens_npu = torch.empty(
-            rows, dtype=torch.int32, device=device)
-        self.runtime_visible_seq_lens_npu = torch.empty(
             rows, dtype=torch.int32, device=device)
         self.runtime_block_table_npu = torch.empty(
             (rows, max_block_num), dtype=torch.int32, device=device)
@@ -942,24 +944,34 @@ class KVOffloadDecodeManager:
 
         compact_bytes = offload.get_sparse_kv_plan_workspace_size(
             rows, self.topk, capacity)
-        row_map_bytes = offload.get_sparse_kv_fsa_row_map_workspace_size(
-            rows, rows)
-        if compact_bytes <= 0 or row_map_bytes <= 0:
+        if compact_bytes <= 0:
             raise RuntimeError("MemFabric returned an invalid Runtime workspace")
         self.runtime_compact_workspace_npu = torch.empty(
             compact_bytes, dtype=torch.uint8, device=device)
-        self.runtime_row_map_workspace_npu = torch.empty(
-            row_map_bytes, dtype=torch.uint8, device=device)
-        self.runtime_external_plan_stride = (
-            offload.get_sparse_kv_fsa_plan_row_stride(self.topk)
-        )
-        self.runtime_external_plan_npu = torch.empty(
-            (rows, self.runtime_external_plan_stride),
-            dtype=torch.int16,
-            device=device,
-        )
-        self.runtime_current_linear_slots_npu = torch.empty(
-            rows, dtype=torch.int32, device=device)
+
+        # FSA-only APIs and buffers must not be a dependency of the already
+        # supported normal Runtime Plan -> Transfer route.
+        if self.use_fused_overlap:
+            self.runtime_visible_seq_lens_npu = torch.empty(
+                rows, dtype=torch.int32, device=device)
+            row_map_bytes = offload.get_sparse_kv_fsa_row_map_workspace_size(
+                rows, rows)
+            if row_map_bytes <= 0:
+                raise RuntimeError(
+                    "MemFabric returned an invalid FSA row-map workspace"
+                )
+            self.runtime_row_map_workspace_npu = torch.empty(
+                row_map_bytes, dtype=torch.uint8, device=device)
+            self.runtime_external_plan_stride = (
+                offload.get_sparse_kv_fsa_plan_row_stride(self.topk)
+            )
+            self.runtime_external_plan_npu = torch.empty(
+                (rows, self.runtime_external_plan_stride),
+                dtype=torch.int16,
+                device=device,
+            )
+            self.runtime_current_linear_slots_npu = torch.empty(
+                rows, dtype=torch.int32, device=device)
 
         # Raw-pointer MemFabric launches cannot extend a temporary Tensor's
         # allocator lifetime.  These manager-owned buffers are reused only
