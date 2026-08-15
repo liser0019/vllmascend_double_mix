@@ -73,6 +73,31 @@ def test_runtime_fused_route_has_no_cpu_bridge_or_transfer():
     assert "runtime_external_plan_npu" in method
 
 
+def test_runtime_fused_accepts_actual_topk_within_configured_capacity():
+    manager = _text(MANAGER)
+    method = _method(
+        manager,
+        "    def prepare_fused_overlap_runtime_plan(",
+        "    def inject_current_kv_into_selection(",
+    )
+
+    assert "actual_topk = topk_indices_npu.shape[1]" in method
+    assert "actual_topk > self.topk" in method
+    assert "actual_topk != self.topk" not in method
+    assert "expected_topk = (num_tokens, self.topk)" not in method
+    assert "get_sparse_kv_fsa_plan_row_stride(\n            actual_topk" in method
+    assert method.count("self._runtime_packed_matrix_view(") >= 5
+
+    configured_topk = 2048
+    actual_topk = 1024
+    configured_stride = (configured_topk + 15) // 16 * 16 + 16
+    actual_stride = (actual_topk + 15) // 16 * 16 + 16
+    assert actual_topk <= configured_topk
+    assert configured_stride == 2064
+    assert actual_stride == 1040
+    assert actual_stride <= configured_stride
+
+
 def test_normal_runtime_and_legacy_fused_routes_remain_available():
     manager = _text(MANAGER)
     attention = _text(ATTENTION)

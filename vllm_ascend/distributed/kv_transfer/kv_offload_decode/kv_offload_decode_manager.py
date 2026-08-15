@@ -885,6 +885,37 @@ class KVOffloadDecodeManager:
             self._allocate_sparse_kv_runtime_buffers(
                 device, self.block_table_cpu.shape[1])
 
+    @staticmethod
+    def _runtime_packed_matrix_view(
+        storage: torch.Tensor,
+        rows: int,
+        columns: int,
+        name: str,
+    ) -> torch.Tensor:
+        """Return a contiguous logical matrix backed by persistent storage.
+
+        Runtime buffers are allocated for the configured maximum TopK.  A
+        normal ``storage[:rows, :columns]`` slice is strided when ``columns``
+        is smaller than that maximum, so it cannot be passed to the raw-pointer
+        MemFabric ABI.  Packing the logical matrix into the flat prefix keeps
+        the storage persistent and allocation-free while allowing each call to
+        use its actual TopK.
+        """
+        if (
+            storage.dim() != 2
+            or not storage.is_contiguous()
+            or rows <= 0
+            or columns <= 0
+            or rows > storage.shape[0]
+            or columns > storage.shape[1]
+        ):
+            raise ValueError(
+                f"invalid packed Runtime view for {name}: "
+                f"storage_shape={tuple(storage.shape)}, rows={rows}, "
+                f"columns={columns}, contiguous={storage.is_contiguous()}"
+            )
+        return storage.view(-1)[: rows * columns].view(rows, columns)
+
     def _allocate_sparse_kv_runtime_buffers(
         self,
         device: torch.device,
@@ -1545,11 +1576,17 @@ class KVOffloadDecodeManager:
                 "NPU FSA plan rows exceed persistent capacity: "
                 f"rows={num_tokens}, capacity={self.max_num_topk_rows}"
             )
-        expected_topk = (num_tokens, self.topk)
-        if tuple(topk_indices_npu.shape) != expected_topk:
+        if topk_indices_npu.dim() != 2 or topk_indices_npu.shape[0] != num_tokens:
             raise ValueError(
-                f"NPU FSA TopK shape must be {expected_topk}, got "
+                "NPU FSA TopK must be a two-dimensional logical-row matrix: "
+                f"expected_rows={num_tokens}, got "
                 f"{tuple(topk_indices_npu.shape)}"
+            )
+        actual_topk = topk_indices_npu.shape[1]
+        if actual_topk <= 0 or actual_topk > self.topk:
+            raise ValueError(
+                "NPU FSA actual TopK must be within the configured capacity: "
+                f"actual_topk={actual_topk}, configured_topk={self.topk}"
             )
         for name, tensor in (
             ("req_ids", req_ids_npu),
@@ -1563,26 +1600,67 @@ class KVOffloadDecodeManager:
                 )
 
         layer_id = self._get_offload_layer_id(layer_name)
+        runtime_topk = self._runtime_packed_matrix_view(
+            self.runtime_topk_indices_npu,
+            num_tokens,
+            actual_topk,
+            "topk_indices",
+        )
+        runtime_current_slots = self._runtime_packed_matrix_view(
+            self.runtime_current_slots_npu,
+            num_tokens,
+            actual_topk,
+            "current_slots",
+        )
+        runtime_miss_tokens = self._runtime_packed_matrix_view(
+            self.runtime_miss_tokens_npu,
+            num_tokens,
+            actual_topk,
+            "miss_tokens",
+        )
+        runtime_miss_slots = self._runtime_packed_matrix_view(
+            self.runtime_miss_slots_npu,
+            num_tokens,
+            actual_topk,
+            "miss_slots",
+        )
+        actual_plan_stride = offload.get_sparse_kv_fsa_plan_row_stride(
+            actual_topk
+        )
+        if (
+            actual_plan_stride <= 0
+            or actual_plan_stride > self.runtime_external_plan_stride
+        ):
+            raise RuntimeError(
+                "MemFabric returned an invalid actual-TopK FSA plan stride: "
+                f"actual_topk={actual_topk}, stride={actual_plan_stride}, "
+                f"configured_stride={self.runtime_external_plan_stride}"
+            )
+        plan = self._runtime_packed_matrix_view(
+            self.runtime_external_plan_npu,
+            num_tokens,
+            actual_plan_stride,
+            "external_plan",
+        )
         self.runtime_req_ids_npu[:num_tokens].copy_(req_ids_npu)
-        self.runtime_topk_indices_npu[:num_tokens].copy_(topk_indices_npu)
+        runtime_topk.copy_(topk_indices_npu)
         self.runtime_stable_prefix_lens_npu[:num_tokens].copy_(
             stable_prefix_lens_npu)
         self.runtime_visible_seq_lens_npu[:num_tokens].copy_(
             visible_seq_lens_npu)
 
-        plan = self.runtime_external_plan_npu[:num_tokens]
         result = offload.sparse_kv_plan_fsa_runtime(
             self.runtime_req_ids_npu[:num_tokens],
             self.runtime_last_req_ids_npu_list[layer_id],
-            self.runtime_topk_indices_npu[:num_tokens],
+            runtime_topk,
             self.runtime_stable_prefix_lens_npu[:num_tokens],
             self.runtime_visible_seq_lens_npu[:num_tokens],
             self.runtime_slot_to_token_npu_list[layer_id],
             self.runtime_lru_slots_npu_list[layer_id],
-            self.runtime_current_slots_npu[:num_tokens],
+            runtime_current_slots,
             self.runtime_miss_count_npu[:num_tokens],
-            self.runtime_miss_tokens_npu[:num_tokens],
-            self.runtime_miss_slots_npu[:num_tokens],
+            runtime_miss_tokens,
+            runtime_miss_slots,
             self.runtime_compact_workspace_npu,
             self.runtime_row_map_workspace_npu,
             plan,

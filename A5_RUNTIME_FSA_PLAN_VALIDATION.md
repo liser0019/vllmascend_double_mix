@@ -24,6 +24,11 @@ Include request reorder/replacement, duplicate TopK, invalid and invisible
 tokens, stable-prefix invalidation, current-token hit/miss/not-in-TopK, and
 fewer evictable slots than misses.
 
+Also configure TopK to 2048 and run at least one call with actual TopK 1024.
+Verify that the NPU plan shape is `[logical_rows, 1040]`, `control[2]` is 1024,
+and all plan/state outputs match the CPU planner. This checks that persistent
+maximum-capacity storage is packed using the per-call actual TopK contract.
+
 ## Stage B: single-card vLLM smoke
 
 Use the normal project build/install commands, then explicitly opt in:

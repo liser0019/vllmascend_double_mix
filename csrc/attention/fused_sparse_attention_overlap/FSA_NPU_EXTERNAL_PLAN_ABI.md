@@ -7,6 +7,13 @@ The plan is a contiguous NPU `int16` tensor with shape
 `[logical_rows, row_stride]`. No part of this ABI is copied to the CPU on the
 Runtime-fused hot path.
 
+The manager allocates persistent storage for the configured maximum TopK, but
+each invocation packs and passes a contiguous view sized for the actual TopK.
+Therefore `0 < actual_topk <= configured_topk` is supported without allocating
+temporary device storage in the hot path. Both `control_offset` and
+`row_stride` below are computed from `actual_topk`, and `control[2]` records
+that same value.
+
 ```text
 alignment_int16 = 16
 control_offset  = align_up(topk, 16)
