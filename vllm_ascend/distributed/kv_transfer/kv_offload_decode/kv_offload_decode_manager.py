@@ -1596,43 +1596,51 @@ class KVOffloadDecodeManager:
             self.fused_overlap_plan_membership_map = selection_membership_map
             return True
 
-        planner_error = None
-        if self.tp_rank == 0:
-            self.fused_plan_status_npu.zero_()
-            try:
-                self.lru_topk_indices_cpu[:num_tokens].copy_(topk_indices_npu)
-                self.lru_req_ids_cpu[:num_tokens].copy_(req_ids_npu)
-                self.lru_stable_prefix_lens_cpu[:num_tokens].copy_(
-                    stable_prefix_lens_npu
+        with torch.autograd.profiler.record_function(
+            "SFA_CPU_LRU_PREPARE_TOTAL"
+        ):
+            planner_error = None
+            if self.tp_rank == 0:
+                self.fused_plan_status_npu.zero_()
+                try:
+                    self.lru_topk_indices_cpu[:num_tokens].copy_(
+                        topk_indices_npu
+                    )
+                    self.lru_req_ids_cpu[:num_tokens].copy_(req_ids_npu)
+                    self.lru_stable_prefix_lens_cpu[:num_tokens].copy_(
+                        stable_prefix_lens_npu
+                    )
+                    self.lru_visible_seq_lens_cpu[:num_tokens].copy_(
+                        visible_seq_lens_npu
+                    )
+                    with torch.autograd.profiler.record_function(
+                        "SFA_CPU_LRU_PLANNER_SYNC"
+                    ):
+                        run_planner(enqueue=False)
+                    self.fused_plan_current_linear_slots_npu[:num_tokens].copy_(
+                        self.lru_physical_row_workspace[
+                            self.max_num_topk_rows * 2 :
+                            self.max_num_topk_rows * 2 + num_tokens
+                        ]
+                    )
+                except Exception as exc:
+                    planner_error = exc
+                    self.fused_plan_status_npu.fill_(1)
+            self.tp_group.broadcast(self.fused_plan_metadata_npu, src=0)
+            if int(self.fused_plan_status_npu.item()) != 0:
+                detail = (
+                    f"{type(planner_error).__name__}: {planner_error}"
+                    if planner_error is not None
+                    else "TP0 external planner failed"
                 )
-                self.lru_visible_seq_lens_cpu[:num_tokens].copy_(
-                    visible_seq_lens_npu
-                )
-                run_planner(enqueue=False)
-                self.fused_plan_current_linear_slots_npu[:num_tokens].copy_(
-                    self.lru_physical_row_workspace[
-                        self.max_num_topk_rows * 2 :
-                        self.max_num_topk_rows * 2 + num_tokens
-                    ]
-                )
-            except Exception as exc:
-                planner_error = exc
-                self.fused_plan_status_npu.fill_(1)
-        self.tp_group.broadcast(self.fused_plan_metadata_npu, src=0)
-        if int(self.fused_plan_status_npu.item()) != 0:
-            detail = (
-                f"{type(planner_error).__name__}: {planner_error}"
-                if planner_error is not None
-                else "TP0 external planner failed"
-            )
-            raise RuntimeError(
-                "SFA fused_overlap external planner failed: "
-                f"layer={layer_name}, tp_rank={self.tp_rank}, {detail}"
-            ) from planner_error
-        self.fused_overlap_plan_owner_layer_id = layer_id
-        self.fused_overlap_plan_topk = self.topk
-        self.fused_overlap_plan_num_tokens = num_tokens
-        self.fused_overlap_plan_membership_map = selection_membership_map
+                raise RuntimeError(
+                    "SFA fused_overlap external planner failed: "
+                    f"layer={layer_name}, tp_rank={self.tp_rank}, {detail}"
+                ) from planner_error
+            self.fused_overlap_plan_owner_layer_id = layer_id
+            self.fused_overlap_plan_topk = self.topk
+            self.fused_overlap_plan_num_tokens = num_tokens
+            self.fused_overlap_plan_membership_map = selection_membership_map
         return True
 
     def prepare_fused_overlap_runtime_plan(

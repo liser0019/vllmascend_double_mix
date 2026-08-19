@@ -235,3 +235,29 @@ def test_mixed_decode_current_kv_and_stale_invalidation_are_explicit():
     assert "current_v=current_v" in exec_kv
     assert "self.current_kv_by_layer.pop(layer_id, None)" in producer
     assert "current_k and current_v must be provided together" in producer
+
+
+def test_cpu_planner_profile_ranges_do_not_touch_runtime_or_capture_paths():
+    manager = _text(MANAGER)
+    cpu_plan = _method(
+        manager,
+        "    def prepare_fused_overlap_external_plan(",
+        "    def prepare_fused_overlap_runtime_plan(",
+    )
+    runtime_plan = _method(
+        manager,
+        "    def prepare_fused_overlap_runtime_plan(",
+        "    def inject_current_kv_into_selection(",
+    )
+    capture_path, eager_path = cpu_plan.split("        if capturing:", 1)[1].split(
+        "        with torch.autograd.profiler.record_function(", 1
+    )
+
+    assert '"SFA_CPU_LRU_PREPARE_TOTAL"' in cpu_plan
+    assert '"SFA_CPU_LRU_PLANNER_SYNC"' in cpu_plan
+    assert "SFA_CPU_LRU_PREPARE_TOTAL" not in capture_path
+    assert "SFA_CPU_LRU_PLANNER_SYNC" not in capture_path
+    assert "SFA_CPU_LRU_PREPARE_TOTAL" not in runtime_plan
+    assert "SFA_CPU_LRU_PLANNER_SYNC" not in runtime_plan
+    assert "run_planner(enqueue=False)" in eager_path
+    assert "synchronize(" not in eager_path

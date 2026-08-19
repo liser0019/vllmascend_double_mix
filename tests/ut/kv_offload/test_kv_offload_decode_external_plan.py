@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -126,17 +126,33 @@ def test_mapped_membership_allocation_initializes_external_plan_control():
     manager.tp_rank = 0
     manager.tp_group = MagicMock()
     real_zeros = torch.zeros
+    allocated = []
 
     def cpu_zeros(*args, **kwargs):
         kwargs["device"] = "cpu"
         return real_zeros(*args, **kwargs)
+
+    def allocate_cpu(shape, dtype, pin_memory):
+        tensor = torch.empty(shape, dtype=dtype)
+        allocated.append(tensor)
+        return tensor
 
     with (
         patch.object(manager_module.torch, "zeros", side_effect=cpu_zeros),
         patch.object(
             manager_module.offload,
             "empty",
-            side_effect=lambda shape, dtype, pin_memory: torch.empty(shape, dtype=dtype),
+            side_effect=allocate_cpu,
+        ),
+        patch.object(
+            manager_module.offload,
+            "get_device_address",
+            side_effect=lambda tensor: tensor.data_ptr(),
+        ),
+        patch.object(
+            manager,
+            "_restore_int16_tensor",
+            side_effect=lambda _ptr, shape: allocated[0].view(shape),
         ),
     ):
         membership = manager.allocate_fused_overlap_membership_map(3)
@@ -145,6 +161,11 @@ def test_mapped_membership_allocation_initializes_external_plan_control():
     assert membership.shape == (3, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT)
     assert membership_again.data_ptr() == membership.data_ptr()
     assert membership.dtype == torch.int16
+    assert manager.fused_overlap_membership_owner_cpu is membership
+    assert (
+        manager.fused_overlap_membership_map_dva.data_ptr()
+        == membership.data_ptr()
+    )
     control = membership[
         :,
         FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_COUNT : FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_COUNT
@@ -215,16 +236,38 @@ def test_eager_external_plan_copies_inputs_and_preserves_cpp_argument_order():
     stable_prefix_lens = torch.tensor([10, 20], dtype=torch.int32)
     visible_seq_lens = torch.tensor([11, 21], dtype=torch.int32)
 
-    assert manager.prepare_fused_overlap_external_plan(
-        layer_name="layer.0",
-        num_tokens=2,
-        topk_indices_npu=topk,
-        req_ids_npu=req_ids,
-        stable_prefix_lens_npu=stable_prefix_lens,
-        visible_seq_lens_npu=visible_seq_lens,
-        selection_membership_map=membership,
-        capturing=False,
-    )
+    profile_events = []
+
+    @contextmanager
+    def record_range(name):
+        profile_events.append(("enter", name))
+        try:
+            yield
+        finally:
+            profile_events.append(("exit", name))
+
+    with patch.object(
+        manager_module.torch.autograd.profiler,
+        "record_function",
+        side_effect=record_range,
+    ):
+        assert manager.prepare_fused_overlap_external_plan(
+            layer_name="layer.0",
+            num_tokens=2,
+            topk_indices_npu=topk,
+            req_ids_npu=req_ids,
+            stable_prefix_lens_npu=stable_prefix_lens,
+            visible_seq_lens_npu=visible_seq_lens,
+            selection_membership_map=membership,
+            capturing=False,
+        )
+
+    assert profile_events == [
+        ("enter", "SFA_CPU_LRU_PREPARE_TOTAL"),
+        ("enter", "SFA_CPU_LRU_PLANNER_SYNC"),
+        ("exit", "SFA_CPU_LRU_PLANNER_SYNC"),
+        ("exit", "SFA_CPU_LRU_PREPARE_TOTAL"),
+    ]
 
     torch.testing.assert_close(manager.lru_topk_indices_cpu[:2], topk)
     torch.testing.assert_close(manager.lru_req_ids_cpu[:2], req_ids)

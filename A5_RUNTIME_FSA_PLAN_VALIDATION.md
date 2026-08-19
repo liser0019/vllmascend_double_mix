@@ -103,6 +103,19 @@ PlanFsa duration, fused-attention duration, and total kernel launches. Begin
 with 20 measured iterations; run long stress/1000 iterations only after
 correctness and short profiling pass.
 
+The eager CPU-planner baseline exposes two profiler ranges:
+
+```text
+SFA_CPU_LRU_PLANNER_SYNC
+SFA_CPU_LRU_PREPARE_TOTAL
+```
+
+`PLANNER_SYNC` measures only the synchronous C++ LRU planner. `PREPARE_TOTAL`
+also includes metadata copies, status setup/checking, current-slot publication,
+and TP broadcast. Estimate CPU bridge overhead as `PREPARE_TOTAL -
+PLANNER_SYNC`. These annotations do not add synchronization and are not emitted
+by the graph-capture or NPU Runtime planner paths.
+
 ## Still unverified locally
 
 ```text
