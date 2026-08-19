@@ -356,6 +356,44 @@ def test_capture_without_fused_overlap_stays_on_current_stream():
     manager.fused_plan_stream.wait_event.assert_not_called()
 
 
+def test_current_kv_is_invalidated_at_each_layer_producer_boundary():
+    manager = _make_plan_manager()
+    manager._offload_new_kv_on_current_stream = MagicMock()
+    decode_k = torch.tensor([1.0])
+    decode_v = torch.tensor([2.0])
+
+    manager.offload_new_kv(
+        layer_name="layer.0",
+        slot_mapping=torch.tensor([0]),
+        k_cache_cpu=torch.empty(1),
+        v_cache_cpu=torch.empty(1),
+        k_cache_npu=None,
+        v_cache_npu=None,
+        k=decode_k,
+        v=decode_v,
+        current_k=decode_k,
+        current_v=decode_v,
+        has_prefill=False,
+    )
+    assert manager.current_kv_by_layer[0] == (decode_k, decode_v)
+
+    # A following pure-prefill producer must remove the old decode value.  If
+    # a consumer is reached erroneously, it will fail explicitly rather than
+    # silently inject stale K/V from the previous model step.
+    manager.offload_new_kv(
+        layer_name="layer.0",
+        slot_mapping=torch.tensor([0]),
+        k_cache_cpu=torch.empty(1),
+        v_cache_cpu=torch.empty(1),
+        k_cache_npu=torch.empty(1),
+        v_cache_npu=torch.empty(1),
+        k=None,
+        v=None,
+        has_prefill=True,
+    )
+    assert 0 not in manager.current_kv_by_layer
+
+
 def test_current_kv_injection_uses_planner_linear_slots_and_sentinel():
     manager = _make_plan_manager()
     manager.topk_buffer_size = 4

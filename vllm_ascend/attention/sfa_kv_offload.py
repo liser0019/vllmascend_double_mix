@@ -383,6 +383,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 v_cache_npu=None,
                 k=k_nope,
                 v=k_pe,
+                current_k=k_nope,
+                current_v=k_pe,
                 has_prefill=False,
                 capturing=get_forward_context().capturing,
             )
@@ -396,6 +398,29 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         manager = get_kv_offload_decode_manager()
         layer_name = self._offload_layer_name()
         k_cache_cpu, v_cache_cpu = self._cpu_cache_pair(manager, layer_name)
+        current_k = None
+        current_v = None
+        num_decode_tokens = int(
+            getattr(attn_metadata, "num_decode_tokens", 0) or 0
+        )
+        if self.use_fused_overlap and num_decode_tokens > 0:
+            if num_decode_tokens > kv_no_split.shape[0]:
+                raise ValueError(
+                    "mixed KV metadata reports more decode tokens than input "
+                    f"rows: decode_tokens={num_decode_tokens}, "
+                    f"input_rows={kv_no_split.shape[0]}"
+                )
+            # split_decodes_and_prefills() and the attention path both define
+            # mixed batches as a decode prefix followed by prefill rows.  The
+            # paged-cache path above computes the full batch; compute only the
+            # decode prefix again here so fused selection receives this step's
+            # current K/V.  This is deliberately correctness-first and can be
+            # replaced by a paged-cache gather after that path is profiled.
+            current_k, current_v = self._compute_kv_only(
+                kv_no_split[:num_decode_tokens],
+                cos[:num_decode_tokens],
+                sin[:num_decode_tokens],
+            )
         manager.offload_new_kv(
             layer_name=layer_name,
             slot_mapping=slots,
@@ -405,6 +430,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             v_cache_npu=kv_cache[1],
             k=None,
             v=None,
+            current_k=current_k,
+            current_v=current_v,
             has_prefill=True,
             capturing=get_forward_context().capturing,
         )
@@ -1081,8 +1108,13 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             )
 
         full_kv_cache_cpu, full_k_rope_cpu = manager.get_fused_overlap_cpu_kv_inputs(layer_name)
-        full_kv_cache = self._flatten_pa_cache(full_kv_cache_cpu).contiguous()
-        full_k_rope = self._flatten_pa_cache(full_k_rope_cpu).contiguous()
+        full_kv_cache = self._flatten_pa_cache(full_kv_cache_cpu)
+        full_k_rope = self._flatten_pa_cache(full_k_rope_cpu)
+        if not full_kv_cache.is_contiguous() or not full_k_rope.is_contiguous():
+            raise RuntimeError(
+                "fused registered-Host DVA views must already be contiguous; "
+                "materializing them with contiguous() would lose the DVA"
+            )
         full_kv_block_table = common_inputs.full_kv_block_table
         full_kv_actual_seq = common_inputs.full_kv_actual_seq
         full_q_actual_seq = common_inputs.full_q_actual_seq
@@ -1172,13 +1204,18 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             self._fused_overlap_decode_logged = True
 
         fused_query = torch.cat([ql_nope_decode, q_pe_decode], dim=-1).contiguous()
+        selection_membership_map_for_fused = (
+            manager.get_fused_overlap_membership_map_for_fused(
+                selection_membership_map
+            )
+        )
         fused_inputs = {
             "query": fused_query,
             "selection_k_rope": selection_k_rope,
             "selection_kv_cache": selection_kv_cache,
             "selection_kv_block_table": selection_block_table,
             "selection_kv_block_status": selection_block_status,
-            "selection_membership_map": selection_membership_map,
+            "selection_membership_map": selection_membership_map_for_fused,
             "selection_external_plan": selection_external_plan,
             "selection_topk_indices": topk_indices_decode,
             "full_k_rope": full_k_rope,

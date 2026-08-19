@@ -1,4 +1,5 @@
 import os
+import platform
 from dataclasses import dataclass
 
 import numpy as np
@@ -277,6 +278,8 @@ class KVOffloadDecodeManager:
             self.max_num_reqs * decode_width,
         )
         self.fused_overlap_membership_map: torch.Tensor | None = None
+        self.fused_overlap_membership_owner_cpu: torch.Tensor | None = None
+        self.fused_overlap_membership_map_dva: torch.Tensor | None = None
         self.fused_overlap_membership_map_rows = 0
         self.fused_overlap_plan_owner_layer_id: int | None = None
         self.fused_overlap_plan_topk: int | None = None
@@ -323,10 +326,17 @@ class KVOffloadDecodeManager:
         )
         config = offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
-        config.size = actual_pool_size_bytes
+        config.reserve_size = actual_pool_size_bytes
+        config.alloc_size = actual_pool_size_bytes
         config.world_size = self.tp_size
         config.rank_id = self.tp_rank
-        offload.initialize(config)
+        config.scene = offload.Scene.SHARED
+        config.register_host_memory = True
+        result = offload.initialize(config)
+        if result not in (None, 0):
+            raise RuntimeError(
+                f"MemFabric shared Host-memory initialization failed: {result}"
+            )
         self.tp_group.barrier()
 
     def _build_cpp(self):
@@ -345,18 +355,20 @@ class KVOffloadDecodeManager:
         abs_path = os.path.dirname(os.path.abspath(__file__))
         src_path = os.path.join(abs_path, "kv_offload_decode.cpp")
         logger.info(f'KV offload decode build cpp utils from src: {src_path}')
+        extra_cflags = [
+            "-O3",
+            "-std=c++20",
+            "-fopenmp",
+            "-fPIC",
+            f"-I{npu_include_path}",
+            f"-I{torch_npu_include}",
+        ]
+        if platform.machine().lower() in ("aarch64", "arm64"):
+            extra_cflags.insert(4, "-march=armv8.2-a+sve+fp16+bf16")
         self.kv_offload_decode_cpp = torch.utils.cpp_extension.load(
             name="kv_offload_decode",
             sources=[src_path],
-            extra_cflags=[
-                "-O3",
-                "-std=c++20",
-                "-fopenmp",
-                "-march=armv8.2-a+sve+fp16+bf16",
-                "-fPIC",
-                f"-I{npu_include_path}",
-                f"-I{torch_npu_include}",
-            ],
+            extra_cflags=extra_cflags,
             extra_ldflags=[
                 "-fopenmp",
                 f"-L{npu_lib_path}",
@@ -525,40 +537,65 @@ class KVOffloadDecodeManager:
                 FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_COUNT - self.topk
             )
             control[:, 7] = FSA_PAIRED_SELECTION_COPY_MARKER
-            owner_ptr[0] = membership_map.data_ptr()
+            membership_dva = int(offload.get_device_address(membership_map))
+            if membership_dva <= 0:
+                raise RuntimeError(
+                    "MemFabric returned an invalid membership Host DVA"
+                )
+            self.fused_overlap_membership_owner_cpu = membership_map
+            owner_ptr[0] = membership_dva
         self.tp_group.broadcast(owner_ptr, src=0)
-        shared_ptr = int(owner_ptr.item())
+        membership_dva = int(owner_ptr.item())
+        membership_map_dva = self._restore_int16_tensor(membership_dva, shape)
         if self.tp_rank != 0:
-            membership_map = self._restore_int16_tensor(shared_ptr, shape)
+            # Non-owner ranks never run the CPU planner.  Keep a metadata-only
+            # DVA view so shape/state code remains uniform across TP ranks.
+            membership_map = membership_map_dva
         if membership_map is None:
             raise RuntimeError("mapped membership storage was not initialized")
         self.tp_group.barrier()
         self.fused_overlap_membership_map = membership_map
+        self.fused_overlap_membership_map_dva = membership_map_dva
         self.fused_overlap_membership_map_rows = row_capacity
         return membership_map
+
+    def get_fused_overlap_membership_map_for_fused(
+        self,
+        planner_membership_map: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the NPU-visible DVA view of CPU planner membership storage."""
+        membership_dva = self.fused_overlap_membership_map_dva
+        if membership_dva is None:
+            raise RuntimeError("fused membership Host DVA view is not initialized")
+        if membership_dva.shape != planner_membership_map.shape:
+            raise RuntimeError(
+                "fused membership CPU/DVA views have different shapes: "
+                f"cpu={tuple(planner_membership_map.shape)}, "
+                f"dva={tuple(membership_dva.shape)}"
+            )
+        return membership_dva
 
     def get_fused_overlap_cpu_kv_inputs(
         self,
         layer_name: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return CPU full KV tensors used by fused_overlap decode.
-
-        On TP0 these are the owned CPU pools; on other ranks they are non-owning
-        GVA views restored after broadcast.
-        """
+        """Return metadata-only NPU-visible DVA views of registered Host KV."""
         if not self.use_fused_overlap:
             raise RuntimeError(
                 "get_fused_overlap_cpu_kv_inputs requires "
                 "kv_offload_decode_config.use_fused_overlap=true"
             )
         layer_id = self._get_offload_layer_id(layer_name)
-        if layer_id >= len(self.k_caches_cpu) or layer_id >= len(self.v_caches_cpu):
+        if (
+            layer_id >= len(self.fused_k_caches_dva)
+            or layer_id >= len(self.fused_v_caches_dva)
+        ):
             raise RuntimeError(
-                "fused_overlap CPU KV views are not registered: "
-                f"layer_id={layer_id}, k_len={len(self.k_caches_cpu)}, "
-                f"v_len={len(self.v_caches_cpu)}"
+                "fused_overlap Host DVA KV views are not registered: "
+                f"layer_id={layer_id}, k_len={len(self.fused_k_caches_dva)}, "
+                f"v_len={len(self.fused_v_caches_dva)}"
             )
-        return self.k_caches_cpu[layer_id], self.v_caches_cpu[layer_id]
+        return self.fused_k_caches_dva[layer_id], self.fused_v_caches_dva[layer_id]
 
     def register_kv_caches(
         self,
@@ -571,6 +608,9 @@ class KVOffloadDecodeManager:
         self.topk_buffers_v: list[torch.Tensor] = []
         self.k_caches_cpu: list[torch.Tensor] = []
         self.v_caches_cpu: list[torch.Tensor] = []
+        self.fused_k_caches_dva: list[torch.Tensor] = []
+        self.fused_v_caches_dva: list[torch.Tensor] = []
+        self.host_dva_by_data_ptr: dict[int, int] = {}
         for layer_name in self.offload_layer_names:
             cache_or_caches = self._as_cache_tuple(kv_caches[layer_name])
             tuple_len = len(cache_or_caches)
@@ -674,8 +714,17 @@ class KVOffloadDecodeManager:
             for layer_id in range(self.num_layers):
                 k_cpu = self.k_caches_cpu[layer_id]
                 v_cpu = self.v_caches_cpu[layer_id]
-                gvas_k_tensor[layer_id] = k_cpu.data_ptr()
-                gvas_v_tensor[layer_id] = v_cpu.data_ptr()
+                k_dva = int(offload.get_device_address(k_cpu))
+                v_dva = int(offload.get_device_address(v_cpu))
+                if k_dva <= 0 or v_dva <= 0:
+                    raise RuntimeError(
+                        "MemFabric returned an invalid registered Host KV DVA: "
+                        f"layer={layer_id}, k_dva={k_dva}, v_dva={v_dva}"
+                    )
+                self.host_dva_by_data_ptr[int(k_cpu.data_ptr())] = k_dva
+                self.host_dva_by_data_ptr[int(v_cpu.data_ptr())] = v_dva
+                gvas_k_tensor[layer_id] = k_dva
+                gvas_v_tensor[layer_id] = v_dva
                 cpu_block_lens_tensor[layer_id, 0] = (
                     k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks
                 )
@@ -701,19 +750,24 @@ class KVOffloadDecodeManager:
                 cpu_block_lens_tensor[layer_id, 1].item(),
             ))
 
-        if self.use_fused_overlap and self.tp_rank != 0:
+        if self.use_fused_overlap:
             cpu_k_shape = [int(x) for x in shape_k_tensor.tolist()]
             cpu_v_shape = [int(x) for x in shape_v_tensor.tolist()]
-            self.k_caches_cpu = [
+            self.fused_k_caches_dva = [
                 self._restore_bfloat16_tensor(ptr, cpu_k_shape)
                 for ptr in self.gvas_k_bases
             ]
-            self.v_caches_cpu = [
+            self.fused_v_caches_dva = [
                 self._restore_bfloat16_tensor(ptr, cpu_v_shape)
                 for ptr in self.gvas_v_bases
             ]
+            if self.tp_rank != 0:
+                # These are metadata-only DVA views.  They must never be
+                # dereferenced by CPU code; TP0 alone owns/writes the CPU pool.
+                self.k_caches_cpu = self.fused_k_caches_dva
+                self.v_caches_cpu = self.fused_v_caches_dva
             logger.info(
-                "[fused_overlap_offload][init] restored shared CPU KV views on "
+                "[fused_overlap_offload][init] restored registered Host DVA KV views on "
                 "tp_rank=%s layer_count=%s k_shape=%s v_shape=%s",
                 self.tp_rank,
                 self.num_layers,
@@ -1021,12 +1075,29 @@ class KVOffloadDecodeManager:
         v_cache_npu: torch.Tensor | None,
         k: torch.Tensor | None,
         v: torch.Tensor | None,
+        current_k: torch.Tensor | None = None,
+        current_v: torch.Tensor | None = None,
         has_prefill: bool = False,
         capturing: bool = False,
     ) -> None:
-        if not has_prefill and k is not None and v is not None:
+        if self.use_fused_overlap:
             layer_id = self._get_offload_layer_id(layer_name)
-            self.current_kv_by_layer[layer_id] = (k, v)
+            # offload_new_kv is the per-layer producer boundary for one model
+            # step.  Invalidate the previous value first so a mixed/prefill
+            # step can never consume stale current K/V from an earlier decode.
+            self.current_kv_by_layer.pop(layer_id, None)
+            if (
+                current_k is None
+                and current_v is None
+                and not has_prefill
+                and k is not None
+                and v is not None
+            ):
+                current_k, current_v = k, v
+            if (current_k is None) != (current_v is None):
+                raise ValueError("current_k and current_v must be provided together")
+            if current_k is not None and current_v is not None:
+                self.current_kv_by_layer[layer_id] = (current_k, current_v)
         use_side_stream = (
             self.tp_rank == 0
             and self.use_fused_overlap
@@ -1136,8 +1207,18 @@ class KVOffloadDecodeManager:
             src_k = int(k_rows.data_ptr()) + token_indices * self.token_size_bytes_k
             src_v = int(v_rows.data_ptr()) + token_indices * self.token_size_bytes_v
 
-        dst_k = int(k_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_k
-        dst_v = int(v_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_v
+        k_cpu_ptr = int(k_cache_cpu.data_ptr())
+        v_cpu_ptr = int(v_cache_cpu.data_ptr())
+        dst_k_base = self.host_dva_by_data_ptr.get(k_cpu_ptr)
+        dst_v_base = self.host_dva_by_data_ptr.get(v_cpu_ptr)
+        if dst_k_base is None or dst_v_base is None:
+            raise RuntimeError(
+                "D2H sparse copy requires registered Host DVA destinations: "
+                f"k_registered={dst_k_base is not None}, "
+                f"v_registered={dst_v_base is not None}"
+            )
+        dst_k = dst_k_base + safe_slots * self.token_size_bytes_k
+        dst_v = dst_v_base + safe_slots * self.token_size_bytes_v
         self.d2h_src_ptrs_npu[:token_count].copy_(src_k)
         self.d2h_src_ptrs_npu[token_count : 2 * token_count].copy_(src_v)
         self.d2h_dst_ptrs_npu[:token_count].copy_(dst_k)

@@ -43,7 +43,29 @@ must be no CPU-plan status error and generated output must match the legacy
 fused route under the same model, prompt, sampling parameters, TopK, and
 capacity.
 
-## Stage C: profile the actual fused decode path
+Before serving, confirm the initialization log reports registered shared Host
+memory and verify that both CPU-planner and Runtime modes pass NPU-visible DVA
+views for full K/V and membership storage. A `507015`/MTE DDR-address error is
+an address-contract failure; do not treat a plain CPU virtual address as a
+valid fused-kernel input.
+
+## Stage C: mixed Prefill/Decode current-KV correctness
+
+Exercise all three scheduler states in both CPU-planner and Runtime modes:
+
+```text
+pure prefill: num_decode_tokens == 0
+pure decode:  num_prefills == 0, num_decode_tokens > 0
+mixed:        num_prefills > 0, num_decode_tokens > 0
+```
+
+For mixed batches, verify that the decode prefix injects K/V produced by the
+current model step while the prefill suffix retains the paged-cache path.
+Then run `pure decode -> mixed` with distinct sentinel K/V values and confirm
+the mixed step cannot reuse the previous step's current K/V. Repeat batch-4
+decode with output lengths 2, 4, and 8 before declaring multi-step stability.
+
+## Stage D: profile the actual fused decode path
 
 The fused Runtime decode trace should contain:
 
@@ -65,7 +87,7 @@ CPU LRU planner host callback
 `OffloadSparseCopyOps` may still appear for the independent D2H writeback;
 classify it by direction and call site before treating it as a fallback.
 
-## Stage D: controlled A/B
+## Stage E: controlled A/B
 
 Compare with identical model, prompts, batch, output length, TopK, resident
 capacity, and device settings:

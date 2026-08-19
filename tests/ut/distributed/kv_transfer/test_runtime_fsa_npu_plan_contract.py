@@ -20,6 +20,8 @@ KERNEL = ROOT / (
     "csrc/attention/fused_sparse_attention_overlap/op_kernel/"
     "fused_sparse_attention_overlap.cpp"
 )
+SETUP = ROOT / "setup.py"
+BUILD_ACLNN = ROOT / "csrc/build_aclnn.sh"
 VECTOR = ROOT / (
     "csrc/attention/fused_sparse_attention_overlap/op_kernel/"
     "fused_sparse_attention_overlap_service_vector_mla.h"
@@ -166,3 +168,70 @@ def test_plan_markers_and_stride_example_match_abi_v1():
     assert control_offset == 2048
     assert stride == 2064
     assert stride * 2 == 4128
+
+
+def test_registered_host_dva_is_used_for_fused_and_d2h_paths():
+    manager = _text(MANAGER)
+    attention = _text(ATTENTION)
+
+    assert "config.reserve_size = actual_pool_size_bytes" in manager
+    assert "config.alloc_size = actual_pool_size_bytes" in manager
+    assert "config.scene = offload.Scene.SHARED" in manager
+    assert "config.register_host_memory = True" in manager
+    assert "offload.get_device_address(k_cpu)" in manager
+    assert "offload.get_device_address(v_cpu)" in manager
+    assert "fused_overlap_membership_owner_cpu" in manager
+    assert "fused_overlap_membership_map_dva" in manager
+    assert "dst_k_base = self.host_dva_by_data_ptr.get(k_cpu_ptr)" in manager
+    assert "dst_v_base = self.host_dva_by_data_ptr.get(v_cpu_ptr)" in manager
+    assert "get_fused_overlap_membership_map_for_fused" in attention
+
+    fused_method = _method(
+        attention,
+        "    def _execute_fused_overlap_offload_decode(",
+        "    def _execute_sparse_flash_attention_process(",
+    )
+    assert "_flatten_pa_cache(full_kv_cache_cpu).contiguous()" not in fused_method
+    assert "materializing them with contiguous() would lose the DVA" in fused_method
+
+
+def test_build_paths_are_a5_and_editable_install_safe():
+    setup = _text(SETUP)
+    build_aclnn = _text(BUILD_ACLNN)
+    manager = _text(MANAGER)
+
+    assert "ROOT_DIR = str(Path(__file__).resolve().parent)" in setup
+    assert setup.count("ROOT_DIR =") == 1
+    assert '["bash", build_script, ROOT_DIR, envs.SOC_VERSION]' in setup
+    assert "cwd=ROOT_DIR" in setup
+    ascend950 = build_aclnn[
+        build_aclnn.index('elif [[ "$SOC_VERSION" =~ ^ascend950 ]]'):
+        build_aclnn.index("else\n    # others")
+    ]
+    assert '"fused_sparse_attention_overlap"' in ascend950
+    assert 'platform.machine().lower() in ("aarch64", "arm64")' in manager
+    vector = _text(VECTOR)
+    assert "pipe_barrier(PIPE_V)" not in vector
+    assert "AscendC::PipeBarrier<PIPE_V>()" in vector
+
+
+def test_mixed_decode_current_kv_and_stale_invalidation_are_explicit():
+    manager = _text(MANAGER)
+    attention = _text(ATTENTION)
+    exec_kv = _method(
+        attention,
+        "    def exec_kv(",
+        "    @staticmethod\n    def _ceil_div",
+    )
+    producer = _method(
+        manager,
+        "    def offload_new_kv(",
+        "    def _offload_new_kv_on_current_stream(",
+    )
+
+    assert 'getattr(attn_metadata, "num_decode_tokens", 0)' in exec_kv
+    assert "kv_no_split[:num_decode_tokens]" in exec_kv
+    assert "current_k=current_k" in exec_kv
+    assert "current_v=current_v" in exec_kv
+    assert "self.current_kv_by_layer.pop(layer_id, None)" in producer
+    assert "current_k and current_v must be provided together" in producer

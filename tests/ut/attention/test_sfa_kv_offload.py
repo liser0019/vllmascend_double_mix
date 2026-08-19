@@ -1,7 +1,7 @@
 """Regression tests for SFA KV-offload attention metadata."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -353,10 +353,12 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
         return kwargs["query"] + 10
 
     manager = SimpleNamespace(
+        use_sparse_kv_runtime=False,
         topk_buffers_k=[torch.zeros((4, 8, 1, 3), dtype=torch.float32)],
         topk_buffers_v=[torch.zeros((4, 8, 1, 1), dtype=torch.float32)],
         _get_offload_layer_id=lambda _: 0,
         get_fused_overlap_cpu_kv_inputs=lambda _: (full_kv_cpu, full_rope_cpu),
+        get_fused_overlap_membership_map_for_fused=lambda value: value,
         allocate_fused_overlap_membership_map=allocate_membership,
         prepare_fused_overlap_external_plan=prepare_plan,
         inject_current_kv_into_selection=inject_current,
@@ -427,6 +429,71 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
         torch.tensor([4, 4], dtype=torch.int32),
     )
     assert plan_inputs["capturing"] is False
+
+
+def test_mixed_exec_kv_produces_current_decode_prefix_for_fused_selection():
+    impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    impl.use_fused_overlap = True
+    impl.layer_name = "model.layers.0.self_attn"
+    impl._current_layer_name = None
+    metadata = SimpleNamespace(
+        attn_state=AscendAttentionState.PrefillNoCache,
+        num_prefills=1,
+        num_decodes=1,
+        num_decode_tokens=2,
+    )
+    kv_no_split = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    cos = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    sin = cos + 10
+    current_k = torch.full((2, 1, 1, 3), 7.0)
+    current_v = torch.full((2, 1, 1, 1), 9.0)
+    manager = SimpleNamespace(offload_new_kv=MagicMock())
+    paged_result = (torch.tensor([1.0]), torch.tensor([2.0]))
+
+    with (
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.AscendSFAImpl.exec_kv",
+            return_value=paged_result,
+        ),
+        patch.object(
+            impl,
+            "_compute_kv_only",
+            return_value=(current_k, current_v),
+        ) as compute_kv,
+        patch.object(
+            impl,
+            "_cpu_cache_pair",
+            return_value=(torch.empty(1), torch.empty(1)),
+        ),
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.get_kv_offload_decode_manager",
+            return_value=manager,
+        ),
+        patch(
+            "vllm_ascend.attention.sfa_kv_offload.get_forward_context",
+            return_value=SimpleNamespace(capturing=False),
+        ),
+        patch("vllm_ascend.attention.sfa_kv_offload._check_device_kv_cache_exist"),
+    ):
+        result = impl.exec_kv(
+            kv_no_split,
+            cos,
+            sin,
+            (torch.empty(1), torch.empty(1)),
+            torch.arange(4),
+            metadata,
+        )
+
+    assert result is paged_result
+    compute_args = compute_kv.call_args.args
+    torch.testing.assert_close(compute_args[0], kv_no_split[:2])
+    torch.testing.assert_close(compute_args[1], cos[:2])
+    torch.testing.assert_close(compute_args[2], sin[:2])
+    call = manager.offload_new_kv.call_args.kwargs
+    assert call["has_prefill"] is True
+    assert call["k"] is None and call["v"] is None
+    assert call["current_k"] is current_k
+    assert call["current_v"] is current_v
 
 
 def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
